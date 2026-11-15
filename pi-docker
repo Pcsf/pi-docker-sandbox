@@ -93,6 +93,11 @@ Options:
                 gh CLI's) for pull requests and issues. Separate from --git
                 because a token is readable inside the container, unlike the
                 forwarded agent. Prefer a fine-grained, repo-scoped token.
+  --forgejo     Expose a credential for the Forgejo or Gitea server at
+                PI_FORGEJO_URL, for git over HTTPS and its API. Uses
+                PI_FORGEJO_USER and PI_FORGEJO_TOKEN, else the credential the
+                host's git holds for that server. Readable inside the
+                container, like --gh. Prefer a scoped access token.
   --help        Show this help message
 
 Arguments:
@@ -322,6 +327,7 @@ LIFEOS_WRITE=false
 WITH_PRIVATE=false
 GIT_MODE=false
 GH_MODE=false
+FORGEJO_MODE=false
 FPGA_MODE=false
 EXTRA_PATHS=()
 PI_ARGS=()
@@ -364,6 +370,9 @@ while [ $# -gt 0 ]; do
             ;;
         --gh)
             GH_MODE=true
+            ;;
+        --forgejo)
+            FORGEJO_MODE=true
             ;;
         --fpga)
             FPGA_MODE=true
@@ -491,7 +500,11 @@ DOCKER_ARGS+=(--tmpfs /etc/ssh/ssh_config.d:rw,nosuid,size=64k)
 # --gh additionally exposes an API token. Unlike the agent socket, a token is
 # readable inside the container and therefore exfiltratable, so it is a separate
 # opt-in and wants a fine-grained token rather than a personal one.
-if [ "$GIT_MODE" = true ] || [ "$GH_MODE" = true ]; then
+#
+# --forgejo is the same kind of secret for a Forgejo or Gitea server, which is
+# reached over HTTPS: the agent socket does not help where the server has SSH
+# switched off.
+if [ "$GIT_MODE" = true ] || [ "$GH_MODE" = true ] || [ "$FORGEJO_MODE" = true ]; then
     GIT_IDENTITY_NAME="$(git config --get user.name 2>/dev/null || true)"
     GIT_IDENTITY_EMAIL="$(git config --get user.email 2>/dev/null || true)"
 
@@ -561,6 +574,48 @@ if [ "$GH_MODE" = true ]; then
 
     export GH_TOKEN="${PI_GH_TOKEN}"
     DOCKER_ARGS+=(--env GH_TOKEN)
+fi
+
+if [ "$FORGEJO_MODE" = true ]; then
+    FORGEJO_URL="${PI_FORGEJO_URL:-}"
+    FORGEJO_URL="${FORGEJO_URL%/}"
+    case "$FORGEJO_URL" in
+        https://?*) ;;
+        *)
+            echo "Error: --forgejo needs PI_FORGEJO_URL set to the server's https:// base URL." >&2
+            exit 1
+            ;;
+    esac
+    FORGEJO_HOST="${FORGEJO_URL#https://}"
+    FORGEJO_HOST="${FORGEJO_HOST%%/*}"
+
+    if [ -z "${PI_FORGEJO_TOKEN:-}" ]; then
+        FORGEJO_CRED="$(printf 'protocol=https\nhost=%s\n\n' "$FORGEJO_HOST" \
+            | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null || true)"
+        PI_FORGEJO_TOKEN="$(printf '%s\n' "$FORGEJO_CRED" | sed -n 's/^password=//p')"
+        PI_FORGEJO_USER="${PI_FORGEJO_USER:-$(printf '%s\n' "$FORGEJO_CRED" | sed -n 's/^username=//p')}"
+        unset FORGEJO_CRED
+    fi
+
+    if [ -z "${PI_FORGEJO_TOKEN:-}" ] || [ -z "${PI_FORGEJO_USER:-}" ]; then
+        echo "Error: --forgejo found no credential for ${FORGEJO_HOST}. Set PI_FORGEJO_USER and" >&2
+        echo "       PI_FORGEJO_TOKEN to a scoped access token, or push to the server once" >&2
+        echo "       from the host so git stores its credential." >&2
+        exit 1
+    fi
+
+    # The helper is passed as environment configuration, so no file is written
+    # and it reads the token from the container's environment at use. It answers
+    # only for this server, so the token is never offered to another host.
+    export FORGEJO_TOKEN="${PI_FORGEJO_TOKEN}"
+    DOCKER_ARGS+=(
+        --env FORGEJO_TOKEN
+        --env "FORGEJO_USER=${PI_FORGEJO_USER}"
+        --env "FORGEJO_URL=${FORGEJO_URL}"
+        --env "GIT_CONFIG_COUNT=1"
+        --env "GIT_CONFIG_KEY_0=credential.${FORGEJO_URL}.helper"
+        --env 'GIT_CONFIG_VALUE_0=!f() { test "$1" = get && printf "username=%s\npassword=%s\n" "$FORGEJO_USER" "$FORGEJO_TOKEN"; }; f'
+    )
 fi
 
 if [ "$UNRESTRICTED_MODE" = true ]; then

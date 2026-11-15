@@ -63,6 +63,7 @@ pi-docker --host-apps --local          # Host apps + local LLMs
 pi-docker --unrestricted               # Host-like access, no Docker sandboxing
 pi-docker --git                        # Clone, pull, commit and push as you
 pi-docker --git --gh                   # ...plus the GitHub API (pull requests, issues)
+pi-docker --forgejo                    # Git over HTTPS and the API of a Forgejo/Gitea server
 pi-docker --host-apps --fpga           # + FPGA toolchain jobs through fpga-run
 pi-docker -- --provider anthropic      # Pass flags to PI after --
 ```
@@ -224,9 +225,9 @@ pi-docker --no-sandbox                 # alias
 
 **Important:** host `/opt` is available at `/host/opt`, not mounted over `/opt`, because the container's PI agent is installed under `/opt/pi-agent`. Mounting host `/opt` at `/opt` would hide the bundled PI executable before it can start.
 
-### Git and GitHub access (`--git`, `--gh`)
+### Git, GitHub and Forgejo access (`--git`, `--gh`, `--forgejo`)
 
-Both are off by default. The sandbox exists to contain an agent that can be
+All three are off by default. The sandbox exists to contain an agent that can be
 talked into things, and an agent that can push is an agent that can rewrite your
 repositories, so credentials are opted into per session rather than inherited
 from whatever the invoking shell happens to hold.
@@ -262,6 +263,26 @@ forwarding avoids. Only pass it when the session needs the API, and prefer a
 fine-grained token scoped to the repositories in play over a personal one. The
 token is handed to Docker by name rather than by value, so it does not appear in
 the command line that other processes on the host can read.
+
+`--forgejo` does the same for a Forgejo or Gitea server reached over HTTPS, which
+is the only way in when the server has SSH switched off:
+
+```bash
+export PI_FORGEJO_URL=https://git.example.com
+pi-docker --forgejo             # clone, pull, push and call the API
+```
+
+The credential is `PI_FORGEJO_USER` and `PI_FORGEJO_TOKEN` when both are set,
+otherwise whatever the host's git has stored for that server (`git credential
+fill`). Inside the container it arrives as `FORGEJO_URL`, `FORGEJO_USER` and
+`FORGEJO_TOKEN`, and git is given a credential helper that answers for that
+server only, so the secret is never offered to another host. The API takes it as
+basic auth: `curl -u "$FORGEJO_USER:$FORGEJO_TOKEN" "$FORGEJO_URL/api/v1/user"`.
+
+Like `--gh`, the secret is readable by the agent. If the host's stored credential
+is your account password, the session gets the whole account, so create an
+access token limited to the scopes the session needs (Settings -> Applications)
+and pass that instead.
 
 ### FPGA toolchain jobs (`--fpga`)
 
@@ -371,5 +392,5 @@ Keep `~/.pi/agent/auth.json` and `models.json` — the container uses them.
 - Read-only root filesystem (`--read-only`)
 - tmpfs for `/tmp` (no persistent writes outside mounts)
 - No `--network host` in normal mode (only in `--login` mode)
-- No git or GitHub credentials unless `--git` / `--gh` is passed, and `--git`
+- No git, GitHub or Forgejo credentials unless `--git` / `--gh` / `--forgejo` is passed, and `--git`
   forwards an agent socket rather than any key material
