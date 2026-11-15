@@ -1,6 +1,9 @@
 FROM archlinux:latest
 
-RUN pacman -Syu --noconfirm && \
+# The Fastly mirror intermittently corrupts large downloads (TLS bad record
+# MAC), which aborts the transaction; use the geo mirror only.
+RUN sed -i '/fastly\.mirror\.pkgbuild\.com/d' /etc/pacman.d/mirrorlist && \
+    pacman -Syu --noconfirm && \
     pacman -S --noconfirm --needed \
         nodejs npm git jq ripgrep ca-certificates \
         openssh github-cli \
@@ -14,7 +17,7 @@ RUN pacman -Syu --noconfirm && \
 RUN npm config set fund false && \
     npm config set update-notifier false && \
     npm config set loglevel error && \
-    npm install -g --prefix /opt/pi-agent @earendil-works/pi-coding-agent@1.4.0 && \
+    npm install -g --prefix /opt/pi-agent @earendil-works/pi-coding-agent@1.5.2 && \
     npm cache clean --force
 
 # LifeOS ships its tooling as TypeScript run with bun, so the LifeOS adapter is
