@@ -13,6 +13,7 @@ A sandboxed Docker environment for the [PI coding agent](https://github.com/badl
 - **Host tool mounting** — expose simple host binaries (python, ghdl, emacs, …) to the container via `--tools`
 - **Unrestricted mode** — run with host-like access when you do not want Docker to be a sandbox
 - **FPGA toolchain jobs** - run Vivado/Quartus jobs in their own containers via `--fpga`, without exposing the Docker socket ([broker/README.md](broker/README.md))
+- **Local image generation** - pass the GPU render devices and the `h3-image` command via `--gpu`
 - **Extension development** — mount your extensions directory for seamless dev
 - **Arch-based base image** — matches the glibc/ABI of an Arch host, so mounted host binaries load without version skew
 
@@ -65,6 +66,7 @@ pi-docker --git                        # Clone, pull, commit and push as you
 pi-docker --git --gh                   # ...plus the GitHub API (pull requests, issues)
 pi-docker --forgejo                    # Git over HTTPS and the API of a Forgejo/Gitea server
 pi-docker --host-apps --fpga           # + FPGA toolchain jobs through fpga-run
+pi-docker --host-apps --local --gpu    # + the GPUs and the h3-image command
 pi-docker -- --provider anthropic      # Pass flags to PI after --
 ```
 
@@ -293,6 +295,25 @@ and streams the log back. The broker refuses directories this session did not
 mount and options its config does not list; the Docker socket itself never
 enters the container. Setup and the config format: [broker/README.md](broker/README.md).
 
+### GPUs and local image generation (`--gpu`)
+
+Passes the host's render devices (`/dev/dri/renderD*`, not the card nodes, so
+the session cannot drive a display) and mounts the local image generator
+read-only: the `h3-image` command at `/usr/local/bin/h3-image`, its `sd-cli`
+and its model folder under `/opt/h3-image/`. Inside the session `h3-image
+--check` reports which GPU can take a run, and images land in `./h3-image` of
+the working directory. It needs `--host-apps`, because the Vulkan drivers come
+from the host's `/usr`. With `--local`, the host's `/sys` is also mounted
+read-only: a rootless container on the host network gets an empty `/sys`, and
+Vulkan finds no device without it. That makes hardware identifiers readable
+(drive and USB serials, MAC addresses), as in any container on the bridge
+network; the host's service tree under `/sys/fs/cgroup` is hidden. `PI_H3_IMAGE`, `PI_H3_SD_DIR` and
+`PI_H3_MODELS` override where the three parts are found; when they are missing
+only the devices are passed.
+
+Dependencies: the `h3-image` command, a Vulkan build of stable-diffusion.cpp
+and the MiniMax-H3-Image model files on the host.
+
 ### Local LLMs (Ollama / LM Studio)
 
 Use the `--local` flag to enable host networking so the container can reach local LLM servers. This is required because servers like LM Studio typically bind to `127.0.0.1` only, which is unreachable from Docker's default bridge network.
@@ -358,6 +379,9 @@ ln -s "$(pwd)/pi-docker" ~/.local/bin/pi-docker
 | npm cache — `--unrestricted` | `/pi-npm-cache/` | read-write | named volume |
 | Broker socket directory - `--fpga` | `/run/pi-broker/` | read-write | bind mount |
 | `broker/fpga-run.ts` - `--fpga` | `/usr/local/bin/fpga-run` | read-only | bind mount |
+| `/dev/dri/renderD*` - `--gpu` | same path | device | device |
+| `h3-image`, `sd-cli` folder, model folder - `--gpu` | `/usr/local/bin/h3-image`, `/opt/h3-image/bin`, `/opt/h3-image/models` | read-only | bind mount |
+| Host `/sys` - `--gpu` with `--local` | `/sys` | read-only | bind mount |
 | `/tmp` | `/tmp` | read-write | tmpfs |
 | `~/.cache` | `/home/pi/.cache/` | read-write | tmpfs |
 

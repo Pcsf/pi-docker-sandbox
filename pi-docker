@@ -80,6 +80,11 @@ Options:
                 Docker socket is never mounted: the broker runs only the
                 launchers configured in PI_BROKER_CONFIG, in directories this
                 session has mounted.
+  --gpu         Pass the host's GPU render devices (/dev/dri/renderD*) into the
+                container and mount the local image generator read-only: the
+                h3-image command, its sd-cli and its model folder. Needs
+                --host-apps, which supplies the host's Vulkan drivers. Images
+                are written to ./h3-image in the working directory.
   --rootful     Use the root Docker daemon even when a rootless one is running.
                 Without this, a rootless daemon is preferred automatically.
   --with-private
@@ -329,6 +334,7 @@ GIT_MODE=false
 GH_MODE=false
 FORGEJO_MODE=false
 FPGA_MODE=false
+GPU_MODE=false
 EXTRA_PATHS=()
 PI_ARGS=()
 PARSING_PI_ARGS=false
@@ -377,6 +383,9 @@ while [ $# -gt 0 ]; do
         --fpga)
             FPGA_MODE=true
             ;;
+        --gpu)
+            GPU_MODE=true
+            ;;
         --tools)
             shift
             TOOLS_LIST="${1:-}"
@@ -416,6 +425,15 @@ fi
 if [ "$UNRESTRICTED_MODE" = true ] && [ "$FPGA_MODE" = true ]; then
     echo "Note: --unrestricted already reaches the host; ignoring --fpga" >&2
     FPGA_MODE=false
+fi
+
+if [ "$UNRESTRICTED_MODE" = true ] && [ "$GPU_MODE" = true ]; then
+    echo "Note: --unrestricted already reaches the host's GPUs; ignoring --gpu" >&2
+    GPU_MODE=false
+fi
+if [ "$GPU_MODE" = true ] && [ "$HOST_APPS_MODE" != true ]; then
+    echo "Error: --gpu needs --host-apps (the Vulkan drivers come from the host's /usr)." >&2
+    exit 1
 fi
 
 # --host-apps supersedes --tools (it covers the same ground more broadly).
@@ -922,6 +940,41 @@ if [ "$FPGA_MODE" = true ]; then
         -v "$SCRIPT_DIR/broker/fpga-run.ts:/usr/local/bin/fpga-run:ro"
         -e "PI_BROKER_SOCK=/run/pi-broker/broker.sock"
     )
+fi
+
+# --gpu: the render nodes only (no card nodes, so no display control), and the
+# image generator's files read-only. Its weights stay on disk and are mapped by
+# the GPU driver, so the container needs no extra memory allowance.
+if [ "$GPU_MODE" = true ]; then
+    gpu_nodes=(/dev/dri/renderD*)
+    if [ ! -e "${gpu_nodes[0]}" ]; then
+        echo "Error: --gpu found no render device under /dev/dri." >&2
+        exit 1
+    fi
+    for node in "${gpu_nodes[@]}"; do
+        DOCKER_ARGS+=(--device "$node")
+    done
+    # With host networking a rootless container gets an empty /sys, and Vulkan
+    # finds no device without it. The bind is the same read-only sysfs a
+    # container on the bridge network sees.
+    if [ "$LOCAL_MODE" = true ]; then
+        DOCKER_ARGS+=(-v /sys:/sys:ro)
+    fi
+    H3_CMD="$(readlink -f "${PI_H3_IMAGE:-$HOME/.local/bin/h3-image}")"
+    H3_SD_DIR="${PI_H3_SD_DIR:-$HOME/ai/stable-diffusion.cpp/build/bin}"
+    H3_MODEL_DIR="${PI_H3_MODELS:-$HOME/ai/models/managed/minimax-h3-image}"
+    if [ -f "$H3_CMD" ] && [ -x "$H3_SD_DIR/sd-cli" ] && [ -d "$H3_MODEL_DIR" ]; then
+        DOCKER_ARGS+=(
+            -v "$H3_CMD:/usr/local/bin/h3-image:ro"
+            -v "$H3_SD_DIR:/opt/h3-image/bin:ro"
+            -v "$H3_MODEL_DIR:/opt/h3-image/models:ro"
+            -e "H3_SD_CLI=/opt/h3-image/bin/sd-cli"
+            -e "H3_MODELS=/opt/h3-image/models"
+            -e "H3_OUT=${CONTAINER_WORKDIR}/h3-image"
+        )
+    else
+        echo "Note: --gpu passes the render devices, but h3-image is not installed here." >&2
+    fi
 fi
 
 write_agent_rules
