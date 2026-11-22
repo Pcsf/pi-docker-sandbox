@@ -86,7 +86,7 @@ Skills are mounted from a local directory (default `~/pi-skills`). Set a custom 
 export PI_SKILLS_DIR=~/path/to/your/skills
 ```
 
-On the host, `~/.pi/agent/skills` is a symlink to the same repo. Inside the container, the directory is bind-mounted directly.
+On the host, `~/.pi/agent/skills` is a symlink to the same repo. Inside the container, the directory is bind-mounted directly. It is read-only: skills are instructions other agents load too, so a session cannot rewrite them unless it was started with `--skills-write`.
 
 ### LifeOS package
 
@@ -361,7 +361,7 @@ ln -s "$(pwd)/pi-docker" ~/.local/bin/pi-docker
 | Current directory | `/workspace` | read-write | bind mount |
 | `~/.pi/agent/` | `/home/pi/.pi/agent/` | read-write | bind mount |
 | LifeOS package/runtime/skills/USER (from `pi-lifeos.json`) | same host absolute paths | read-only | bind mounts |
-| Skills dir | `/home/pi/.pi/agent/skills/` | read-write | bind mount |
+| Skills dir | `/home/pi/.pi/agent/skills/` | read-only (read-write with `--skills-write`) | bind mount |
 | Extensions dir | `/home/pi/.pi/agent/extensions/` | read-write | bind mount |
 | Extra paths | `/repos/<dirname>` | read-write | bind mount |
 | Extra paths — `--unrestricted` | same absolute path | read-write | bind mount |

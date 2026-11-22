@@ -85,6 +85,9 @@ Options:
                 h3-image command, its sd-cli and its model folder. Needs
                 --host-apps, which supplies the host's Vulkan drivers. Images
                 are written to ./h3-image in the working directory.
+  --skills-write
+                Mount the skills directory read-write, for a session that is
+                meant to edit skills. It is read-only otherwise.
   --rootful     Use the root Docker daemon even when a rootless one is running.
                 Without this, a rootless daemon is preferred automatically.
   --with-private
@@ -335,6 +338,7 @@ GH_MODE=false
 FORGEJO_MODE=false
 FPGA_MODE=false
 GPU_MODE=false
+SKILLS_WRITE=false
 EXTRA_PATHS=()
 PI_ARGS=()
 PARSING_PI_ARGS=false
@@ -385,6 +389,9 @@ while [ $# -gt 0 ]; do
             ;;
         --gpu)
             GPU_MODE=true
+            ;;
+        --skills-write)
+            SKILLS_WRITE=true
             ;;
         --tools)
             shift
@@ -689,9 +696,13 @@ if [ "$UNRESTRICTED_MODE" != true ] && [ -d "${PI_CONFIG_DIR}" ]; then
     DOCKER_ARGS+=(-v "${PI_CONFIG_DIR}:/home/pi/.pi/agent")
 fi
 
-# Mount skills directory (read-write, resolves host symlink)
+# Mount skills directory (resolves host symlink). Read-only unless --skills-write:
+# skills are instructions that other agents load too, so a session must not be
+# able to rewrite them unasked.
 if [ "$UNRESTRICTED_MODE" != true ] && [ -d "${PI_SKILLS_DIR}" ]; then
-    DOCKER_ARGS+=(-v "${PI_SKILLS_DIR}:/home/pi/.pi/agent/skills")
+    SKILLS_MOUNT_MODE=":ro"
+    [ "$SKILLS_WRITE" = true ] && SKILLS_MOUNT_MODE=""
+    DOCKER_ARGS+=(-v "${PI_SKILLS_DIR}:/home/pi/.pi/agent/skills${SKILLS_MOUNT_MODE}")
 fi
 
 # Mount host-owned LifeOS resources from the adapter's private config. The
