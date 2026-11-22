@@ -389,7 +389,7 @@ Named volumes (`pi-sandbox-npm-global`, `pi-sandbox-npm-cache`) persist between 
 
 ## Updating PI
 
-1. Edit `Dockerfile` — change the version number in the `npm install -g @earendil-works/pi-coding-agent@…` line
+1. Edit `Dockerfile` — change `ARG PI_VERSION=…` (the pi agent). `ARG BUN_VERSION=…` is the separate bun runtime pin, with its own version numbering
 2. Rebuild: `pi-docker --build` (never `sudo docker build`, see [Build the image](#1-build-the-image))
 3. Confirm: `pi-docker --version` prints the new version
 4. Clear cached extensions: `docker volume rm pi-sandbox-npm-global pi-sandbox-npm-cache` (on the rootless daemon, if you use one)

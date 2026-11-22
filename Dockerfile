@@ -14,10 +14,11 @@ RUN sed -i '/fastly\.mirror\.pkgbuild\.com/d' /etc/pacman.d/mirrorlist && \
 # Install pi agent to /opt/pi-agent instead of /usr so it survives the
 # --host-apps mode's /usr overlay. Produces /opt/pi-agent/bin/pi that's
 # on PATH below.
+ARG PI_VERSION=1.6.0
 RUN npm config set fund false && \
     npm config set update-notifier false && \
     npm config set loglevel error && \
-    npm install -g --prefix /opt/pi-agent @earendil-works/pi-coding-agent@1.5.2 && \
+    npm install -g --prefix /opt/pi-agent "@earendil-works/pi-coding-agent@${PI_VERSION}" && \
     npm cache clean --force
 
 # LifeOS ships its tooling as TypeScript run with bun, so the LifeOS adapter is
@@ -26,7 +27,8 @@ RUN npm config set fund false && \
 # global root install, leaving a bun that exits 1 on every invocation, so it is
 # invoked explicitly here. The version check fails the build rather than
 # shipping a broken bun.
-RUN npm install -g --prefix /opt/pi-agent bun@1.4.0 && \
+ARG BUN_VERSION=1.4.0
+RUN npm install -g --prefix /opt/pi-agent "bun@${BUN_VERSION}" && \
     node /opt/pi-agent/lib/node_modules/bun/install.js && \
     /opt/pi-agent/bin/bun --version && \
     npm cache clean --force
