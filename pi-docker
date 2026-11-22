@@ -80,6 +80,17 @@ Options:
                 Docker socket is never mounted: the broker runs only the
                 launchers configured in PI_BROKER_CONFIG, in directories this
                 session has mounted.
+  --egress-allowlist
+                No network except an allow-list: the container gets loopback
+                only, and a per-session proxy on the host lets it reach
+                only the host:port entries of the allow-list file (over its
+                HTTP proxy, which also carries HTTPS and SSH) and the host's
+                loopback ports listed as local:PORT. Web search, page fetches
+                and anything else not listed stop working. Cannot be combined
+                with --local or --login.
+  --egress-add GROUP[,GROUP]
+                Also allow the named [GROUP] sections of the allow-list for
+                this session. Needs --egress-allowlist.
   --gpu         Pass the host's GPU render devices (/dev/dri/renderD*) into the
                 container and mount the local image generator read-only: the
                 h3-image command, its sd-cli and its model folder. Needs
@@ -123,6 +134,12 @@ Environment:
   PI_LIFEOS_PRIVATE_DIRS
                       Space-separated USER subdirectories masked unless
                       --with-private is given (default: FINANCES HEALTH).
+  PI_EGRESS_ALLOW     Allow-list for --egress-allowlist (default:
+                      ~/.config/pi-sandbox/egress-allow.txt). It stays on the
+                      host. Copy egress/egress-allow.example.txt to start one.
+  PI_EGRESS_PROXY_PORT
+                      Container loopback port of the HTTP proxy under
+                      --egress-allowlist (default: 3128).
   PI_AGENT_RULES      Colon-separated Markdown files concatenated, in order,
                       into ~/.pi/agent/AGENTS.md before every launch: Pi's
                       global instructions, kept equal to their sources. Unset
@@ -140,6 +157,9 @@ Examples:
   pi-docker --host-apps               # Full host app access (write-jail mode)
   pi-docker --host-apps --local       # Host apps + local LLMs
   pi-docker --unrestricted            # Host-like access, no Docker sandboxing
+  pi-docker --egress-allowlist --git  # No network but the allow-list
+  pi-docker --egress-allowlist --egress-add npm
+                                      # ...plus the list's [npm] group
 USAGE
     exit 0
 }
@@ -339,6 +359,8 @@ FORGEJO_MODE=false
 FPGA_MODE=false
 GPU_MODE=false
 SKILLS_WRITE=false
+EGRESS_MODE=false
+EGRESS_ADD=""
 EXTRA_PATHS=()
 PI_ARGS=()
 PARSING_PI_ARGS=false
@@ -393,6 +415,17 @@ while [ $# -gt 0 ]; do
         --skills-write)
             SKILLS_WRITE=true
             ;;
+        --egress-allowlist)
+            EGRESS_MODE=true
+            ;;
+        --egress-add)
+            shift
+            EGRESS_ADD="${1:-}"
+            if [ -z "$EGRESS_ADD" ]; then
+                echo "Error: --egress-add requires a comma-separated list of allow-list group names" >&2
+                exit 1
+            fi
+            ;;
         --tools)
             shift
             TOOLS_LIST="${1:-}"
@@ -438,6 +471,22 @@ if [ "$UNRESTRICTED_MODE" = true ] && [ "$GPU_MODE" = true ]; then
     echo "Note: --unrestricted already reaches the host's GPUs; ignoring --gpu" >&2
     GPU_MODE=false
 fi
+if [ "$UNRESTRICTED_MODE" = true ] && [ "$EGRESS_MODE" = true ]; then
+    echo "Note: --unrestricted uses the host network; ignoring --egress-allowlist" >&2
+    EGRESS_MODE=false
+    EGRESS_ADD=""
+fi
+if [ -n "$EGRESS_ADD" ] && [ "$EGRESS_MODE" != true ]; then
+    echo "Error: --egress-add names groups of the egress allow-list; it needs --egress-allowlist." >&2
+    exit 1
+fi
+if [ "$EGRESS_MODE" = true ] && { [ "$LOCAL_MODE" = true ] || [ "$LOGIN_MODE" = true ]; }; then
+    echo "Error: --egress-allowlist cannot be combined with --local or --login: those give the" >&2
+    echo "       session the host's network, which is what the allow-list takes away. A local" >&2
+    echo "       model server is reached with a local:PORT entry in the allow-list instead." >&2
+    exit 1
+fi
+
 if [ "$GPU_MODE" = true ] && [ "$HOST_APPS_MODE" != true ]; then
     echo "Error: --gpu needs --host-apps (the Vulkan drivers come from the host's /usr)." >&2
     exit 1
@@ -910,10 +959,23 @@ fi
 if [ "$LOGIN_MODE" = true ] || [ "$LOCAL_MODE" = true ] || [ "$UNRESTRICTED_MODE" = true ]; then
     # Host network: needed for OAuth callbacks or local LLM access
     DOCKER_ARGS+=(--network host -e PI_HOST_NETWORK=1)
+elif [ "$EGRESS_MODE" = true ]; then
+    # Loopback only; the egress proxy below is the one way out.
+    DOCKER_ARGS+=(--network none)
 else
     # Bridge network with host.docker.internal
     DOCKER_ARGS+=(--add-host=host.docker.internal:host-gateway)
 fi
+
+# Host-side helpers that live exactly as long as this session.
+SESSION_PIDS=()
+SESSION_DIRS=()
+stop_session_helpers() {
+    local pid dir
+    for pid in "${SESSION_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for dir in "${SESSION_DIRS[@]}"; do rm -rf "$dir"; done
+}
+trap stop_session_helpers EXIT
 
 # --fpga: the broker lives exactly as long as this session. It is told the
 # container->host path map, so it refuses any directory not mounted here.
@@ -932,10 +994,11 @@ if [ "$FPGA_MODE" = true ]; then
     mkdir -p "$(dirname "$BROKER_LOG")"
     BROKER_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pi-broker.XXXXXX")"
     chmod 700 "$BROKER_DIR"
+    SESSION_DIRS+=("$BROKER_DIR")
     bun "$SCRIPT_DIR/broker/broker.ts" --socket "$BROKER_DIR/broker.sock" \
         --config "$BROKER_CONFIG" --parent $$ "${BROKER_MAPS[@]}" 2>>"$BROKER_LOG" &
     BROKER_PID=$!
-    trap 'kill "$BROKER_PID" 2>/dev/null; rm -rf "$BROKER_DIR"' EXIT
+    SESSION_PIDS+=("$BROKER_PID")
     for _ in $(seq 50); do
         [ -S "$BROKER_DIR/broker.sock" ] && break
         kill -0 "$BROKER_PID" 2>/dev/null || break
@@ -950,6 +1013,67 @@ if [ "$FPGA_MODE" = true ]; then
         -v "$BROKER_DIR:/run/pi-broker"
         -v "$SCRIPT_DIR/broker/fpga-run.ts:/usr/local/bin/fpga-run:ro"
         -e "PI_BROKER_SOCK=/run/pi-broker/broker.sock"
+    )
+fi
+
+# --egress-allowlist: the container has no network interface but loopback. A
+# relay started by the wrapper entrypoint passes its loopback ports to this
+# session's proxy on the host, which allows only what the list names. The list
+# itself stays on the host.
+if [ "$EGRESS_MODE" = true ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+    EGRESS_LIST="${PI_EGRESS_ALLOW:-${XDG_CONFIG_HOME:-$HOME/.config}/pi-sandbox/egress-allow.txt}"
+    EGRESS_LOG="${XDG_STATE_HOME:-$HOME/.local/state}/pi-sandbox/egress.log"
+    EGRESS_PROXY_PORT="${PI_EGRESS_PROXY_PORT:-3128}"
+    EGRESS_PROXY_URL="http://127.0.0.1:${EGRESS_PROXY_PORT}"
+    EGRESS_NO_PROXY="localhost,127.0.0.1,::1"
+    if ! command -v bun >/dev/null; then
+        echo "Error: --egress-allowlist needs bun on the host to run the egress proxy." >&2
+        exit 1
+    fi
+    EGRESS_ADD_ARGS=()
+    [ -n "$EGRESS_ADD" ] && EGRESS_ADD_ARGS=(--add "$EGRESS_ADD")
+    # Checks the list before anything starts, so a mistake is shown here rather
+    # than only in the log; also yields the ports the relay forwards.
+    if ! EGRESS_LOCAL_PORTS="$(bun "$SCRIPT_DIR/egress/proxy.ts" --list "$EGRESS_LIST" \
+            "${EGRESS_ADD_ARGS[@]}" --print-local-ports)"; then
+        exit 1
+    fi
+    mkdir -p "$(dirname "$EGRESS_LOG")"
+    EGRESS_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pi-egress.XXXXXX")"
+    chmod 700 "$EGRESS_DIR"
+    SESSION_DIRS+=("$EGRESS_DIR")
+    bun "$SCRIPT_DIR/egress/proxy.ts" --socket "$EGRESS_DIR/egress.sock" --list "$EGRESS_LIST" \
+        "${EGRESS_ADD_ARGS[@]}" --session "pi-sandbox-$$" --parent $$ 2>>"$EGRESS_LOG" &
+    EGRESS_PID=$!
+    SESSION_PIDS+=("$EGRESS_PID")
+    for _ in $(seq 50); do
+        [ -S "$EGRESS_DIR/egress.sock" ] && break
+        kill -0 "$EGRESS_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [ ! -S "$EGRESS_DIR/egress.sock" ]; then
+        echo "Error: the egress proxy did not start; see $EGRESS_LOG" >&2
+        tail -n 5 "$EGRESS_LOG" >&2
+        exit 1
+    fi
+    DOCKER_ARGS+=(
+        --entrypoint /opt/pi-egress/entrypoint.sh
+        -v "$EGRESS_DIR:/run/pi-egress"
+        -v "$SCRIPT_DIR/egress/entrypoint.sh:/opt/pi-egress/entrypoint.sh:ro"
+        -v "$SCRIPT_DIR/egress/relay.ts:/opt/pi-egress/relay.ts:ro"
+        -v "$SCRIPT_DIR/egress/ssh_config:/etc/ssh/ssh_config.d/50-pi-egress.conf:ro"
+        -e "PI_EGRESS_SOCK=/run/pi-egress/egress.sock"
+        -e "PI_EGRESS_PROXY_PORT=${EGRESS_PROXY_PORT}"
+        -e "PI_EGRESS_LOCAL_PORTS=${EGRESS_LOCAL_PORTS}"
+        -e "HTTP_PROXY=${EGRESS_PROXY_URL}"
+        -e "HTTPS_PROXY=${EGRESS_PROXY_URL}"
+        -e "http_proxy=${EGRESS_PROXY_URL}"
+        -e "https_proxy=${EGRESS_PROXY_URL}"
+        -e "NO_PROXY=${EGRESS_NO_PROXY}"
+        -e "no_proxy=${EGRESS_NO_PROXY}"
+        # Node's built-in fetch and http ignore the variables above unless asked.
+        -e "NODE_USE_ENV_PROXY=1"
     )
 fi
 
@@ -997,10 +1121,10 @@ if [ ${#PI_ARGS[@]} -gt 0 ]; then
     DOCKER_ARGS+=("${PI_ARGS[@]}")
 fi
 
-if [ "$FPGA_MODE" != true ]; then
+if [ "$FPGA_MODE" != true ] && [ "$EGRESS_MODE" != true ]; then
     exec "${DOCKER_ARGS[@]}"
 fi
-# Not exec'd, so the EXIT trap can stop the broker when the session ends.
+# Not exec'd, so the EXIT trap can stop the session helpers when it ends.
 set +e
 "${DOCKER_ARGS[@]}"
 exit $?

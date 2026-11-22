@@ -1,0 +1,5 @@
+# pi-docker --egress-allowlist: the session has no network, so every ssh
+# connection goes through the host egress proxy, which allows only listed
+# host:port entries.
+Host *
+    ProxyCommand /opt/pi-agent/bin/bun /opt/pi-egress/relay.ts connect %h %p

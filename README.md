@@ -14,6 +14,7 @@ A sandboxed Docker environment for the [PI coding agent](https://github.com/badl
 - **Unrestricted mode** — run with host-like access when you do not want Docker to be a sandbox
 - **FPGA toolchain jobs** - run Vivado/Quartus jobs in their own containers via `--fpga`, without exposing the Docker socket ([broker/README.md](broker/README.md))
 - **Local image generation** - pass the GPU render devices and the `h3-image` command via `--gpu`
+- **Egress allow-list** - no network except the `host:port` and `local:PORT` entries of a list kept on the host, via `--egress-allowlist`
 - **Extension development** — mount your extensions directory for seamless dev
 - **Arch-based base image** — matches the glibc/ABI of an Arch host, so mounted host binaries load without version skew
 
@@ -67,6 +68,8 @@ pi-docker --git --gh                   # ...plus the GitHub API (pull requests, 
 pi-docker --forgejo                    # Git over HTTPS and the API of a Forgejo/Gitea server
 pi-docker --host-apps --fpga           # + FPGA toolchain jobs through fpga-run
 pi-docker --host-apps --local --gpu    # + the GPUs and the h3-image command
+pi-docker --egress-allowlist --git     # No network but the allow-list (git over SSH included)
+pi-docker --egress-allowlist --egress-add npm   # ...plus the list's [npm] group
 pi-docker -- --provider anthropic      # Pass flags to PI after --
 ```
 
@@ -75,6 +78,7 @@ pi-docker -- --provider anthropic      # Pass flags to PI after --
 ### Prerequisites
 
 - Docker installed and running
+- `bun` on the host, for `--fpga` and `--egress-allowlist` (it runs their per-session helpers)
 - `~/.pi/agent/` directory exists (created by previous PI installation)
 
 ### Skills
@@ -295,6 +299,84 @@ and streams the log back. The broker refuses directories this session did not
 mount and options its config does not list; the Docker socket itself never
 enters the container. Setup and the config format: [broker/README.md](broker/README.md).
 
+### Egress allow-list (`--egress-allowlist`)
+
+For a session that holds private data and reads untrusted content. The
+container gets no network (`--network none`, loopback only), so a subverted
+session cannot send anything anywhere except to the places you listed.
+
+pi-docker starts one proxy per session on the host (`egress/proxy.ts`) that
+listens on a unix socket in a private per-session directory, mounted at
+`/run/pi-egress`. Inside the container a relay (`egress/relay.ts`), started by
+the wrapper entrypoint `egress/entrypoint.sh` before it runs the image's own
+entrypoint, listens on loopback ports and passes each connection to that
+socket. Every decision is made by the proxy, on the host:
+
+- `HTTP_PROXY` and `HTTPS_PROXY` (and their lowercase forms) point at
+  `http://127.0.0.1:3128`; plain HTTP requests and `CONNECT host:port` tunnels
+  through it reach listed `host:port` entries, so HTTPS and SSH work too.
+  `NO_PROXY` covers loopback, and `NODE_USE_ENV_PROXY=1` makes Node's built-in
+  `fetch` use the proxy.
+- A `local:PORT` entry makes the host's `127.0.0.1:PORT` appear at
+  `127.0.0.1:PORT` and `[::1]:PORT` in the container, so a model provider set to
+  `http://localhost:8094/v1` works unchanged.
+- ssh tunnels every connection through the proxy
+  (`/etc/ssh/ssh_config.d/50-pi-egress.conf`), so git over SSH works for a
+  listed `github.com:22`; with `--git` the forwarded agent is used as before.
+
+The list is `~/.config/pi-sandbox/egress-allow.txt` (override with
+`PI_EGRESS_ALLOW`). It stays on the host and is never mounted into the
+container. pi-docker never creates it: copy `egress/egress-allow.example.txt`
+and edit it.
+
+```
+# One entry per line; # starts a comment.
+local:8094               # the host's 127.0.0.1:8094
+forge.example.org:443    # host:port (your git server)
+github.com:22
+[2001:db8::10]:443       # an IPv6 address
+
+[npm]                    # a named group, used only with --egress-add npm
+registry.npmjs.org:443
+```
+
+- Entries before any `[group]` header, or under `[default]`, always apply. A
+  named group applies only when the session asks for it:
+  `pi-docker --egress-allowlist --egress-add npm,pypi`. An unknown group or a
+  malformed line stops the launch and names the line.
+- Matching is exact on host and port, case-insensitive on the host: no
+  wildcards and no subdomains. `github.com:22` allows neither
+  `api.github.com:22` nor `github.com:443`.
+- A name that is not listed is refused without being looked up, so it cannot
+  carry data out through DNS either.
+- A listed name must resolve to a public address, and the proxy connects to the
+  address it checked. A name that resolves to a loopback, link-local, private or
+  shared (100.64.0.0/10) address is refused, so DNS cannot turn an entry into a
+  way to reach services on this machine or the LAN. To reach such a service,
+  list its address literally (`192.168.1.20:443`), `localhost:PORT`, or use
+  `local:PORT`.
+
+Every decision is logged on the host, one line each, in
+`~/.local/state/pi-sandbox/egress.log`:
+
+```
+2026-11-22T08:39:28.496Z egress pi-sandbox-3293866: denied CONNECT example.com:443: not in the allow-list
+2026-11-22T08:39:28.710Z egress pi-sandbox-3293866: allowed CONNECT github.com:22 -> 140.82.121.3
+```
+
+What stops working: web search and page fetches, package installs unless the
+registry is listed or its group added, cloud model providers unless their API
+host is listed, and anything else not on the list. A program that ignores the
+proxy variables gets no network at all.
+
+`--egress-allowlist` cannot be combined with `--local` or `--login`, which use
+the host network; `--unrestricted` ignores it. The proxy stops with the
+session, also when the session is killed outright. If a `local:` entry needs
+port 3128, set `PI_EGRESS_PROXY_PORT` to move the proxy.
+
+Dependencies: `bun` on the host (runs `egress/proxy.ts`); the image's own bun
+runs the relay. Tests: `cd egress && bun test`.
+
 ### GPUs and local image generation (`--gpu`)
 
 Passes the host's render devices (`/dev/dri/renderD*`, not the card nodes, so
@@ -382,6 +464,9 @@ ln -s "$(pwd)/pi-docker" ~/.local/bin/pi-docker
 | `/dev/dri/renderD*` - `--gpu` | same path | device | device |
 | `h3-image`, `sd-cli` folder, model folder - `--gpu` | `/usr/local/bin/h3-image`, `/opt/h3-image/bin`, `/opt/h3-image/models` | read-only | bind mount |
 | Host `/sys` - `--gpu` with `--local` | `/sys` | read-only | bind mount |
+| Egress socket directory - `--egress-allowlist` | `/run/pi-egress/` | read-write | bind mount |
+| `egress/entrypoint.sh`, `egress/relay.ts` - `--egress-allowlist` | `/opt/pi-egress/entrypoint.sh`, `/opt/pi-egress/relay.ts` | read-only | bind mount |
+| `egress/ssh_config` - `--egress-allowlist` | `/etc/ssh/ssh_config.d/50-pi-egress.conf` | read-only | bind mount |
 | `/tmp` | `/tmp` | read-write | tmpfs |
 | `~/.cache` | `/home/pi/.cache/` | read-write | tmpfs |
 
@@ -416,5 +501,6 @@ Keep `~/.pi/agent/auth.json` and `models.json` — the container uses them.
 - Read-only root filesystem (`--read-only`)
 - tmpfs for `/tmp` (no persistent writes outside mounts)
 - No `--network host` in normal mode (only in `--login` mode)
+- No network at all under `--egress-allowlist`, except what its host-side allow-list names
 - No git, GitHub or Forgejo credentials unless `--git` / `--gh` / `--forgejo` is passed, and `--git`
   forwards an agent socket rather than any key material

@@ -1,0 +1,28 @@
+# pi-docker --egress-allowlist: the only places a session may reach.
+# Copy to ~/.config/pi-sandbox/egress-allow.txt (or point PI_EGRESS_ALLOW at it).
+#
+# One entry per line:
+#   host:port      a name or address, reached through the HTTP proxy
+#                  (plain HTTP requests and CONNECT tunnels, so also HTTPS and SSH)
+#   [ipv6]:port    an IPv6 address
+#   local:port     the host's 127.0.0.1:port, seen at 127.0.0.1:port in the session
+# Matching is exact: no wildcards, no subdomains, the port must match.
+# A listed name must resolve to a public address; to reach a service on this
+# machine or the LAN, list its address literally or use local:port.
+#
+# Entries before any [group] header, or under [default], always apply.
+# A named group applies only when the session asks: --egress-add npm,pypi
+
+# Local model proxy
+local:8094
+# Your git server over HTTPS: replace with your own git server's name
+forge.example.org:443
+# GitHub over SSH
+github.com:22
+
+[npm]
+registry.npmjs.org:443
+
+[pypi]
+pypi.org:443
+files.pythonhosted.org:443
