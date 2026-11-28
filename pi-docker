@@ -1005,7 +1005,12 @@ if [ "$LAN_BLOCK" = true ]; then
     done < <(docker ps --filter label=pi-sandbox.net-session --format '{{.Names}} {{.Label "pi-sandbox.net-session"}}')
     # The session goes first: without the firewall container it has no network.
     SESSION_CONTAINERS+=("pi-sandbox-$$" "$LAN_NET")
+    # The IPv6 prefixes this host is directly on: their devices hold public
+    # addresses, which no list of private ranges would catch.
+    LAN_PREFIXES6="$(ip -6 route show 2>/dev/null \
+        | awk '$1 ~ /^[23][0-9a-f]*:.*\// && !/ via / { print $1 }' | sort -u | tr '\n' ' ')" || LAN_PREFIXES6=""
     if ! docker run -d --rm --name "$LAN_NET" --label "pi-sandbox.net-session=$$" \
+            -e "PI_LAN_PREFIXES6=${LAN_PREFIXES6}" \
             --user 0:0 --cap-drop=ALL --cap-add=NET_ADMIN --security-opt=no-new-privileges \
             --read-only --tmpfs /tmp:rw,noexec,nosuid,size=1m --pids-limit 32 --memory 64m \
             -v "$SCRIPT_DIR/lan/block.sh:/opt/pi-lan/block.sh:ro" \

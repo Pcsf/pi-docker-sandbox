@@ -309,6 +309,12 @@ VPN addresses, the router, other devices at home, link-local addresses. Names
 still resolve: the resolvers Docker hands the container stay reachable on port
 53 only, since a home resolver is usually the router.
 
+Over IPv6 the devices of a LAN hold public addresses, so pi-docker also passes
+the IPv6 prefixes the host is directly on (`ip -6 route`), and those are
+refused together with the reserved IPv6 ranges; other public IPv6 addresses
+pass. An internal IPv6 network that is reached through a router is not known to
+the host this way and is not refused.
+
 pi-docker starts one small container per session (`pi-sandbox-net-<pid>`, from
 the same image) that sets these rules with `lan/block.sh` and holds the only
 capability that can change them (`NET_ADMIN`). The session joins that

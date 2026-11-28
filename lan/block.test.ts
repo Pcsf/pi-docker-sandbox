@@ -33,6 +33,7 @@ beforeAll(async () => {
   const started = await docker(
     "run", "-d", "--rm", "--name", net, "--user", "0:0", "--cap-drop=ALL", "--cap-add=NET_ADMIN", "--security-opt=no-new-privileges",
     "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=1m", "-v", `${join(here, "block.sh")}:/opt/pi-lan/block.sh:ro`,
+    "--dns", "1.1.1.1", "--dns", "2606:4700:4700::1111", "-e", "PI_LAN_PREFIXES6=2a00:db9:1::/64 2a00:db9:2::/56;reboot nonsense",
     "--entrypoint", "/bin/sh", image, "/opt/pi-lan/block.sh",
   );
   if (started.code !== 0) throw new Error(`the firewall container did not start: ${started.err}`);
@@ -80,7 +81,23 @@ describe("lan/block.sh", () => {
     for (const range of ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]) {
       expect(rules.some((rule) => rule.includes(`-d ${range}`) && rule.includes("-j REJECT")), range).toBe(true);
     }
-    expect((await docker("exec", net, "ip6tables", "-S", "OUTPUT")).out).toContain("-P OUTPUT DROP");
+  }, 60_000);
+
+  test("IPv6 passes to public addresses only: the host's own prefixes and the reserved ranges are refused", async () => {
+    const rules = (await docker("exec", net, "ip6tables", "-S", "OUTPUT")).out.split("\n");
+    const at = (text: string) => rules.findIndex((rule) => rule.includes(text));
+    const everythingElse = at("! -d 2000::/3 -j REJECT");
+    expect(everythingElse).toBe(rules.length - 1);
+    for (const refused of ["-d 2a00:db9:1::/64 -j REJECT", "-d 2001:db8::/32 -j REJECT", "-d 2002::/16 -j REJECT", "-d 2001::/32 -j REJECT"]) {
+      expect(at(refused), refused).toBeGreaterThan(-1);
+    }
+    expect(rules.some((rule) => /reboot|nonsense|db9:2/.test(rule))).toBe(false);
+    for (const protocol of ["udp", "tcp"]) {
+      const names = rules.findIndex((rule) => rule.includes("-d 2606:4700:4700::1111/128") && rule.includes(`-p ${protocol}`) && rule.includes("--dport 53") && rule.includes("-j ACCEPT"));
+      expect(names, `${protocol} 53 to the IPv6 resolver`).toBeGreaterThan(-1);
+      expect(names).toBeLessThan(rules.findIndex((rule) => rule.includes("-j REJECT")));
+    }
+    expect(rules.filter((rule) => rule.includes("-j ACCEPT") && !rule.includes("--dport 53") && !rule.includes("-o lo"))).toEqual([]);
   }, 60_000);
 
   test("the script is the one pi-docker mounts", () => {
