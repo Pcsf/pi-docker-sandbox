@@ -7,6 +7,7 @@ RUN sed -i '/fastly\.mirror\.pkgbuild\.com/d' /etc/pacman.d/mirrorlist && \
     pacman -S --noconfirm --needed \
         nodejs npm git jq ripgrep ca-certificates \
         openssh github-cli \
+        iptables \
         octave && \
     pacman -Scc --noconfirm && \
     rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/*

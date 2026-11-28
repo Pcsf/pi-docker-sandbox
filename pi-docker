@@ -91,6 +91,12 @@ Options:
   --egress-add GROUP[,GROUP]
                 Also allow the named [GROUP] sections of the allow-list for
                 this session. Needs --egress-allowlist.
+  --lan         Let the session reach the local network. Without it, a session
+                on the default network reaches the internet but is refused at
+                private and reserved addresses: this machine's own LAN and
+                VPN addresses, the router, other devices at home. No effect
+                with --local, --login and --unrestricted (host network) or
+                --egress-allowlist (no network).
   --gpu         Pass the host's GPU render devices (/dev/dri/renderD*) into the
                 container and mount the local image generator read-only: the
                 h3-image command, its sd-cli and its model folder. Needs
@@ -361,6 +367,8 @@ GPU_MODE=false
 SKILLS_WRITE=false
 EGRESS_MODE=false
 EGRESS_ADD=""
+LAN_MODE=false
+LAN_BLOCK=false
 EXTRA_PATHS=()
 PI_ARGS=()
 PARSING_PI_ARGS=false
@@ -417,6 +425,9 @@ while [ $# -gt 0 ]; do
             ;;
         --egress-allowlist)
             EGRESS_MODE=true
+            ;;
+        --lan)
+            LAN_MODE=true
             ;;
         --egress-add)
             shift
@@ -962,20 +973,60 @@ if [ "$LOGIN_MODE" = true ] || [ "$LOCAL_MODE" = true ] || [ "$UNRESTRICTED_MODE
 elif [ "$EGRESS_MODE" = true ]; then
     # Loopback only; the egress proxy below is the one way out.
     DOCKER_ARGS+=(--network none)
-else
+elif [ "$LAN_MODE" = true ]; then
     # Bridge network with host.docker.internal
     DOCKER_ARGS+=(--add-host=host.docker.internal:host-gateway)
+else
+    # Bridge network without the LAN; joined below, once its firewall is up.
+    LAN_BLOCK=true
 fi
 
 # Host-side helpers that live exactly as long as this session.
 SESSION_PIDS=()
 SESSION_DIRS=()
+SESSION_CONTAINERS=()
 stop_session_helpers() {
-    local pid dir
+    local pid dir name
     for pid in "${SESSION_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     for dir in "${SESSION_DIRS[@]}"; do rm -rf "$dir"; done
+    for name in "${SESSION_CONTAINERS[@]}"; do docker rm -f "$name" >/dev/null 2>&1 || true; done
 }
 trap stop_session_helpers EXIT
+
+# Default network: the session joins the network of a small container that holds
+# the firewall (lan/block.sh). The session itself has no capability to change it.
+if [ "$LAN_BLOCK" = true ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+    LAN_NET="pi-sandbox-net-$$"
+    # A firewall container whose launcher was killed outright outlives its session.
+    while read -r stale_name stale_pid; do
+        [ -n "$stale_name" ] || continue
+        kill -0 "$stale_pid" 2>/dev/null || docker rm -f "$stale_name" >/dev/null 2>&1 || true
+    done < <(docker ps --filter label=pi-sandbox.net-session --format '{{.Names}} {{.Label "pi-sandbox.net-session"}}')
+    # The session goes first: without the firewall container it has no network.
+    SESSION_CONTAINERS+=("pi-sandbox-$$" "$LAN_NET")
+    if ! docker run -d --rm --name "$LAN_NET" --label "pi-sandbox.net-session=$$" \
+            --user 0:0 --cap-drop=ALL --cap-add=NET_ADMIN --security-opt=no-new-privileges \
+            --read-only --tmpfs /tmp:rw,noexec,nosuid,size=1m --pids-limit 32 --memory 64m \
+            -v "$SCRIPT_DIR/lan/block.sh:/opt/pi-lan/block.sh:ro" \
+            --entrypoint /bin/sh "${IMAGE_NAME}" /opt/pi-lan/block.sh >/dev/null; then
+        echo "Error: the network firewall container did not start, so the session was not started." >&2
+        echo "       --lan runs without it, with the local network reachable." >&2
+        exit 1
+    fi
+    for _ in $(seq 100); do
+        docker exec "$LAN_NET" test -f /tmp/lan-block-ready 2>/dev/null && break
+        docker inspect "$LAN_NET" >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    if ! docker exec "$LAN_NET" test -f /tmp/lan-block-ready 2>/dev/null; then
+        echo "Error: the network firewall could not be set up, so the session was not started." >&2
+        echo "       --lan runs without it, with the local network reachable." >&2
+        docker logs "$LAN_NET" 2>&1 | tail -n 5 >&2
+        exit 1
+    fi
+    DOCKER_ARGS+=(--network "container:$LAN_NET")
+fi
 
 # --fpga: the broker lives exactly as long as this session. It is told the
 # container->host path map, so it refuses any directory not mounted here.
@@ -1121,7 +1172,7 @@ if [ ${#PI_ARGS[@]} -gt 0 ]; then
     DOCKER_ARGS+=("${PI_ARGS[@]}")
 fi
 
-if [ "$FPGA_MODE" != true ] && [ "$EGRESS_MODE" != true ]; then
+if [ "$FPGA_MODE" != true ] && [ "$EGRESS_MODE" != true ] && [ "$LAN_BLOCK" != true ]; then
     exec "${DOCKER_ARGS[@]}"
 fi
 # Not exec'd, so the EXIT trap can stop the session helpers when it ends.

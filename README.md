@@ -68,6 +68,7 @@ pi-docker --git --gh                   # ...plus the GitHub API (pull requests, 
 pi-docker --forgejo                    # Git over HTTPS and the API of a Forgejo/Gitea server
 pi-docker --host-apps --fpga           # + FPGA toolchain jobs through fpga-run
 pi-docker --host-apps --local --gpu    # + the GPUs and the h3-image command
+pi-docker --lan                        # Also reach the local network (blocked by default)
 pi-docker --egress-allowlist --git     # No network but the allow-list (git over SSH included)
 pi-docker --egress-allowlist --egress-add npm   # ...plus the list's [npm] group
 pi-docker -- --provider anthropic      # Pass flags to PI after --
@@ -79,6 +80,7 @@ pi-docker -- --provider anthropic      # Pass flags to PI after --
 
 - Docker installed and running
 - `bun` on the host, for `--fpga` and `--egress-allowlist` (it runs their per-session helpers)
+- `iptables` and `ip6tables` in the image (the Dockerfile installs them), for the default network's firewall
 - `~/.pi/agent/` directory exists (created by previous PI installation)
 
 ### Skills
@@ -299,6 +301,30 @@ and streams the log back. The broker refuses directories this session did not
 mount and options its config does not list; the Docker socket itself never
 enters the container. Setup and the config format: [broker/README.md](broker/README.md).
 
+### Local network (`--lan`)
+
+A session on the default network reaches the internet but not the local
+network. Private and reserved addresses are refused: this machine's own LAN and
+VPN addresses, the router, other devices at home, link-local addresses. Names
+still resolve: the resolvers Docker hands the container stay reachable on port
+53 only, since a home resolver is usually the router.
+
+pi-docker starts one small container per session (`pi-sandbox-net-<pid>`, from
+the same image) that sets these rules with `lan/block.sh` and holds the only
+capability that can change them (`NET_ADMIN`). The session joins that
+container's network and keeps all capabilities dropped, so it cannot lift the
+rules, as root either. Both containers end with the session; one left behind by
+a launcher that was killed outright is removed at the next start. If the rules
+cannot be set, the session does not start.
+
+`--lan` skips all of this and gives the session the plain bridge network, with
+the local network reachable. `--local`, `--login` and `--unrestricted` use the
+host's network and `--egress-allowlist` has none, so the firewall does not
+apply to them.
+
+Tests: `cd lan && bun test` (needs Docker, the image and a LAN address on the
+host).
+
 ### Egress allow-list (`--egress-allowlist`)
 
 For a session that holds private data and reads untrusted content. The
@@ -501,6 +527,7 @@ Keep `~/.pi/agent/auth.json` and `models.json` — the container uses them.
 - Read-only root filesystem (`--read-only`)
 - tmpfs for `/tmp` (no persistent writes outside mounts)
 - No `--network host` in normal mode (only in `--login` mode)
+- No route to the local network in normal mode: private and reserved addresses are refused unless `--lan` is passed
 - No network at all under `--egress-allowlist`, except what its host-side allow-list names
 - No git, GitHub or Forgejo credentials unless `--git` / `--gh` / `--forgejo` is passed, and `--git`
   forwards an agent socket rather than any key material
