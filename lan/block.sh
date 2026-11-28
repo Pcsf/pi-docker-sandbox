@@ -24,6 +24,9 @@ refuse() {
 {
     table
     names '^[0-9a-fA-F]*:[0-9a-fA-F:]*$'
+    # Router and neighbour discovery and the multicast listener report, which
+    # an IPv6 link runs on.
+    for type in 133 135 136 143; do printf '%s\n' "-A OUTPUT -p ipv6-icmp --icmpv6-type $type -j ACCEPT"; done
     for prefix in ${PI_LAN_PREFIXES6:-}; do
         case "$prefix" in
             *[!0-9a-fA-F:/]* | *:*/*/* | /* | */) ;;

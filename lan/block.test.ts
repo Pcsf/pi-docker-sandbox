@@ -6,6 +6,11 @@ import { join } from "node:path";
 const here = import.meta.dir;
 const image = process.env.PI_SANDBOX_IMAGE ?? "pi-sandbox";
 const net = `pi-sandbox-net-test-${process.pid}`;
+// An IPv6 network of this test's own, with a prefix that reads as public. Nothing on it leaves the host.
+const v6 = { network: `pi-sandbox-net-test6-${process.pid}`, subnet: "2a00:db9:99::/64", target: "2a00:db9:99::b" };
+const v6Open = `${v6.network}-open`;
+const v6Refused = `${v6.network}-refused`;
+const v6Target = `${v6.network}-target`;
 const rootless = `${process.env.XDG_RUNTIME_DIR ?? ""}/docker.sock`;
 const env = { ...process.env, ...(!process.env.DOCKER_HOST && existsSync(rootless) ? { DOCKER_HOST: `unix://${rootless}` } : {}) };
 
@@ -17,8 +22,19 @@ async function docker(...args: string[]) {
 }
 
 const hardened = ["--cap-drop=ALL", "--security-opt=no-new-privileges"];
-const inBlockedNetwork = (...command: string[]) => docker("run", "--rm", "--network", `container:${net}`, ...hardened, ...command);
-const ready = async () => (await docker("exec", net, "test", "-f", "/tmp/lan-block-ready")).code === 0;
+const inNetworkOf = (name: string, ...command: string[]) => docker("run", "--rm", "--network", `container:${name}`, ...hardened, ...command);
+const inBlockedNetwork = (...command: string[]) => inNetworkOf(net, ...command);
+const ready = async (name = net) => (await docker("exec", name, "test", "-f", "/tmp/lan-block-ready")).code === 0;
+
+async function firewall(name: string, ...options: string[]) {
+  const started = await docker(
+    "run", "-d", "--rm", "--name", name, "--user", "0:0", "--cap-drop=ALL", "--cap-add=NET_ADMIN", "--security-opt=no-new-privileges",
+    "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=1m", "-v", `${join(here, "block.sh")}:/opt/pi-lan/block.sh:ro`,
+    ...options, "--entrypoint", "/bin/sh", image, "/opt/pi-lan/block.sh",
+  );
+  if (started.code !== 0) throw new Error(`the firewall container ${name} did not start: ${started.err}`);
+  for (let i = 0; i < 100 && !(await ready(name)); i++) await Bun.sleep(100);
+}
 
 let lanAddress: string;
 let target: ReturnType<typeof Bun.serve>;
@@ -30,18 +46,21 @@ beforeAll(async () => {
   if (!lan) throw new Error("this test needs a non-loopback IPv4 address on the host");
   lanAddress = lan.address;
   target = Bun.serve({ hostname: "0.0.0.0", port: 0, fetch: () => new Response("LAN-TARGET") });
-  const started = await docker(
-    "run", "-d", "--rm", "--name", net, "--user", "0:0", "--cap-drop=ALL", "--cap-add=NET_ADMIN", "--security-opt=no-new-privileges",
-    "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=1m", "-v", `${join(here, "block.sh")}:/opt/pi-lan/block.sh:ro`,
-    "--dns", "1.1.1.1", "--dns", "2606:4700:4700::1111", "-e", "PI_LAN_PREFIXES6=2a00:db9:1::/64 2a00:db9:2::/56;reboot nonsense",
-    "--entrypoint", "/bin/sh", image, "/opt/pi-lan/block.sh",
+  await firewall(net, "--dns", "1.1.1.1", "--dns", "2606:4700:4700::1111", "-e", "PI_LAN_PREFIXES6=2a00:db9:1::/64 2a00:db9:2::/56;reboot nonsense");
+  const made = await docker("network", "create", "--ipv6", "--subnet", v6.subnet, v6.network);
+  if (made.code !== 0) throw new Error(`the IPv6 test network could not be made: ${made.err}`);
+  const served = await docker(
+    "run", "-d", "--rm", "--name", v6Target, "--network", v6.network, "--ip6", v6.target, ...hardened, "--entrypoint", "node", image,
+    "-e", 'require("http").createServer((q, r) => r.end("V6-TARGET")).listen(8000, "::")',
   );
-  if (started.code !== 0) throw new Error(`the firewall container did not start: ${started.err}`);
-  for (let i = 0; i < 100 && !(await ready()); i++) await Bun.sleep(100);
-}, 60_000);
+  if (served.code !== 0) throw new Error(`the IPv6 target did not start: ${served.err}`);
+  await firewall(v6Open, "--network", v6.network);
+  await firewall(v6Refused, "--network", v6.network, "-e", `PI_LAN_PREFIXES6=${v6.subnet}`);
+}, 120_000);
 
 afterAll(async () => {
-  await docker("rm", "-f", net);
+  for (const name of [net, v6Open, v6Refused, v6Target]) await docker("rm", "-f", name);
+  await docker("network", "rm", v6.network);
   target?.stop(true);
 });
 
@@ -97,7 +116,20 @@ describe("lan/block.sh", () => {
       expect(names, `${protocol} 53 to the IPv6 resolver`).toBeGreaterThan(-1);
       expect(names).toBeLessThan(rules.findIndex((rule) => rule.includes("-j REJECT")));
     }
-    expect(rules.filter((rule) => rule.includes("-j ACCEPT") && !rule.includes("--dport 53") && !rule.includes("-o lo"))).toEqual([]);
+    const others = rules.filter((rule) => rule.includes("-j ACCEPT") && !rule.includes("--dport 53") && !rule.includes("-o lo"));
+    expect(others.every((rule) => rule.includes("-p ipv6-icmp") && /--icmpv6-type (133|135|136|143)\b/.test(rule)), others.join(" | ")).toBe(true);
+    expect(others.map((rule) => /--icmpv6-type (\d+)/.exec(rule)?.[1]).sort()).toEqual(["133", "135", "136", "143"]);
+  }, 60_000);
+
+  test("over IPv6 a public-looking address answers, which needs neighbour discovery to pass", async () => {
+    const fetched = await inNetworkOf(v6Open, "--entrypoint", "curl", image, "-s", "-m", "5", `http://[${v6.target}]:8000/`);
+    expect(fetched.out).toBe("V6-TARGET");
+  }, 60_000);
+
+  test("the same address is refused once its prefix is named as the host's own", async () => {
+    const refused = await inNetworkOf(v6Refused, "--entrypoint", "curl", image, "-s", "-m", "5", `http://[${v6.target}]:8000/`);
+    expect(refused.out).toBe("");
+    expect(refused.code).toBe(7);
   }, 60_000);
 
   test("the script is the one pi-docker mounts", () => {

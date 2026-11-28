@@ -328,8 +328,8 @@ the local network reachable. `--local`, `--login` and `--unrestricted` use the
 host's network and `--egress-allowlist` has none, so the firewall does not
 apply to them.
 
-Tests: `cd lan && bun test` (needs Docker, the image and a LAN address on the
-host).
+Tests: `cd lan && bun test` (needs Docker with IPv6 networks, the image and a
+LAN address on the host; it makes and removes an IPv6 network of its own).
 
 ### Egress allow-list (`--egress-allowlist`)
 
