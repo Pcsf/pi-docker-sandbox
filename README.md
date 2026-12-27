@@ -68,6 +68,7 @@ pi-docker --git --gh                   # ...plus the GitHub API (pull requests, 
 pi-docker --forgejo                    # Git over HTTPS and the API of a Forgejo/Gitea server
 pi-docker --host-apps --fpga           # + FPGA toolchain jobs through fpga-run
 pi-docker --host-apps --local --gpu    # + the GPUs and the h3-image command
+pi-docker --host-apps --solidcraft     # + SolidCraft with its plugins, for the solidcraft skill
 pi-docker --lan                        # Also reach the local network (blocked by default)
 pi-docker --egress-allowlist --git     # No network but the allow-list (git over SSH included)
 pi-docker --egress-allowlist --egress-add npm   # ...plus the list's [npm] group
@@ -428,6 +429,25 @@ only the devices are passed.
 Dependencies: the `h3-image` command, a Vulkan build of stable-diffusion.cpp
 and the MiniMax-H3-Image model files on the host.
 
+### SolidCraft (`--solidcraft`)
+
+Lets a session design parts with the `solidcraft` skill, without a window and
+without MCP. It mounts read-only `solidcraft-cli` at
+`/usr/local/bin/solidcraft-cli` and the installed plugins at
+`/opt/solidcraft/plugins`. Each folder the user approved for a plugin in
+SolidCraft (`.grants/*.json` in the plugin folder) is mounted at its own host
+path, writable only when the approval allows writing. The session cannot change
+the approvals or the plugins. It needs `--host-apps`, because the skill's
+script runs on the host's `python3`. The program is looked up at every start, so
+a SolidCraft update needs nothing here; `PI_SOLIDCRAFT_CLI` and
+`PI_SOLIDCRAFT_PLUGINS` name other places. Where SolidCraft is not installed, the
+session says so and starts without it.
+
+A session cannot see whether SolidCraft's window is open on the host. Do not
+have the same design open in both.
+
+Dependencies: SolidCraft (proven with 0.71.0) and `jq` on the host.
+
 ### Local LLMs (Ollama / LM Studio)
 
 Use the `--local` flag to enable host networking so the container can reach local LLM servers. This is required because servers like LM Studio typically bind to `127.0.0.1` only, which is unreachable from Docker's default bridge network.
@@ -495,6 +515,8 @@ ln -s "$(pwd)/pi-docker" ~/.local/bin/pi-docker
 | `broker/fpga-run.ts` - `--fpga` | `/usr/local/bin/fpga-run` | read-only | bind mount |
 | `/dev/dri/renderD*` - `--gpu` | same path | device | device |
 | `h3-image`, `sd-cli` folder, model folder - `--gpu` | `/usr/local/bin/h3-image`, `/opt/h3-image/bin`, `/opt/h3-image/models` | read-only | bind mount |
+| `solidcraft-cli`, plugin folder - `--solidcraft` | `/usr/local/bin/solidcraft-cli`, `/opt/solidcraft/plugins` | read-only | bind mount |
+| Folders approved for a SolidCraft plugin - `--solidcraft` | same path | as approved | bind mount |
 | Host `/sys` - `--gpu` with `--local` | `/sys` | read-only | bind mount |
 | Egress socket directory - `--egress-allowlist` | `/run/pi-egress/` | read-write | bind mount |
 | `egress/entrypoint.sh`, `egress/relay.ts` - `--egress-allowlist` | `/opt/pi-egress/entrypoint.sh`, `/opt/pi-egress/relay.ts` | read-only | bind mount |

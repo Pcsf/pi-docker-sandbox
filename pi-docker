@@ -102,6 +102,10 @@ Options:
                 h3-image command, its sd-cli and its model folder. Needs
                 --host-apps, which supplies the host's Vulkan drivers. Images
                 are written to ./h3-image in the working directory.
+  --solidcraft  Mount SolidCraft read-only: its solidcraft-cli, the installed
+                plugins, and each folder a plugin was approved for, at its own
+                path and writable only where the approval says so. Needs
+                --host-apps, which supplies python3 for the solidcraft skill.
   --skills-write
                 Mount the skills directory read-write, for a session that is
                 meant to edit skills. It is read-only otherwise.
@@ -364,6 +368,7 @@ GH_MODE=false
 FORGEJO_MODE=false
 FPGA_MODE=false
 GPU_MODE=false
+SOLIDCRAFT_MODE=false
 SKILLS_WRITE=false
 EGRESS_MODE=false
 EGRESS_ADD=""
@@ -419,6 +424,9 @@ while [ $# -gt 0 ]; do
             ;;
         --gpu)
             GPU_MODE=true
+            ;;
+        --solidcraft)
+            SOLIDCRAFT_MODE=true
             ;;
         --skills-write)
             SKILLS_WRITE=true
@@ -482,6 +490,10 @@ if [ "$UNRESTRICTED_MODE" = true ] && [ "$GPU_MODE" = true ]; then
     echo "Note: --unrestricted already reaches the host's GPUs; ignoring --gpu" >&2
     GPU_MODE=false
 fi
+if [ "$UNRESTRICTED_MODE" = true ] && [ "$SOLIDCRAFT_MODE" = true ]; then
+    echo "Note: --unrestricted already reaches the host's files; ignoring --solidcraft" >&2
+    SOLIDCRAFT_MODE=false
+fi
 if [ "$UNRESTRICTED_MODE" = true ] && [ "$EGRESS_MODE" = true ]; then
     echo "Note: --unrestricted uses the host network; ignoring --egress-allowlist" >&2
     EGRESS_MODE=false
@@ -501,6 +513,19 @@ fi
 if [ "$GPU_MODE" = true ] && [ "$HOST_APPS_MODE" != true ]; then
     echo "Error: --gpu needs --host-apps (the Vulkan drivers come from the host's /usr)." >&2
     exit 1
+fi
+
+if [ "$SOLIDCRAFT_MODE" = true ]; then
+    SOLIDCRAFT_CLI="$(readlink -f "${PI_SOLIDCRAFT_CLI:-$HOME/.local/bin/solidcraft-cli}" || true)"
+    SOLIDCRAFT_PLUGINS="${PI_SOLIDCRAFT_PLUGINS:-$HOME/.local/share/solidcraft/plugins}"
+    if [ "$HOST_APPS_MODE" != true ]; then
+        echo "Error: --solidcraft needs --host-apps (python3 comes from the host's /usr)." >&2
+        exit 1
+    fi
+    if [ ! -x "$SOLIDCRAFT_CLI" ] || [ ! -d "$SOLIDCRAFT_PLUGINS" ]; then
+        echo "Note: starting without SolidCraft; --solidcraft found no solidcraft-cli at '${PI_SOLIDCRAFT_CLI:-$HOME/.local/bin/solidcraft-cli}' or no plugins at '$SOLIDCRAFT_PLUGINS'." >&2
+        SOLIDCRAFT_MODE=false
+    fi
 fi
 
 # --host-apps supersedes --tools (it covers the same ground more broadly).
@@ -1131,6 +1156,17 @@ if [ "$EGRESS_MODE" = true ]; then
         # Node's built-in fetch and http ignore the variables above unless asked.
         -e "NODE_USE_ENV_PROXY=1"
     )
+fi
+
+if [ "$SOLIDCRAFT_MODE" = true ]; then
+    DOCKER_ARGS+=(
+        -v "$SOLIDCRAFT_CLI:/usr/local/bin/solidcraft-cli:ro"
+        -v "$SOLIDCRAFT_PLUGINS:/opt/solidcraft/plugins:ro"
+    )
+    # An approval names a folder by its host path, so it is mounted at that path.
+    while IFS=$'\t' read -r mode folder; do
+        [ -d "$folder" ] && DOCKER_ARGS+=(-v "${folder}:${folder}${mode#rw}")
+    done < <(jq -r '.folders[]? | [if .write then "rw" else ":ro" end, .folder] | @tsv' "$SOLIDCRAFT_PLUGINS"/.grants/*.json | sort -u)
 fi
 
 # --gpu: the render nodes only (no card nodes, so no display control), and the
