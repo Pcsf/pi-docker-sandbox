@@ -1,7 +1,7 @@
 // pi-docker is run here against a stand-in for the docker command that records its calls,
 // in a home folder of its own, so no container starts.
 import { afterAll, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -17,12 +17,16 @@ function put(path: string, text: string, mode = 0o644) {
 }
 
 function launch(...args: string[]) {
+  return launchFrom(join(import.meta.dir, "pi-docker"), {}, ...args);
+}
+
+function launchFrom(script: string, extra: Record<string, string>, ...args: string[]) {
   const log = join(home, "docker.log");
   const work = join(home, "work");
   mkdirSync(work, { recursive: true });
-  const done = Bun.spawnSync([join(import.meta.dir, "pi-docker"), ...args], {
+  const done = Bun.spawnSync([script, ...args], {
     cwd: work,
-    env: { PATH: `${join(home, "bin")}:${process.env.PATH}`, HOME: home, FAKE_DOCKER_LOG: log, DOCKER_HOST: "unix:///nowhere" },
+    env: { PATH: `${join(home, "bin")}:${process.env.PATH}`, HOME: home, FAKE_DOCKER_LOG: log, DOCKER_HOST: "unix:///nowhere", ...extra },
   });
   const calls = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => line.split("\x1f").slice(0, -1)) : [];
   return { code: done.exitCode, err: done.stderr.toString(), run: calls.filter((call) => call[0] === "run").at(-1) };
@@ -75,4 +79,36 @@ test("--solidcraft needs --host-apps, and a machine without SolidCraft gets a se
   expect(gone.code).toBe(0);
   expect(gone.err).toContain("solidcraft-cli");
   expect(gone.run!.join(" ")).not.toContain("/opt/solidcraft");
+});
+
+// A copy of the script in a folder of its own, so the my-skills clone of this machine is not next to it.
+function scriptIn(repos: string) {
+  const script = join(home, repos, "pi-sandbox/pi-docker");
+  mkdirSync(dirname(script), { recursive: true });
+  copyFileSync(join(import.meta.dir, "pi-docker"), script);
+  return script;
+}
+const skillMounts = (run?: string[]) => run!.filter((arg) => arg.includes(":/home/pi/.pi/agent/skills"));
+
+test("the my-skills clone next to pi-sandbox is mounted, not the folder of links in ~/.pi/agent", () => {
+  const script = scriptIn("repos");
+  const skills = join(home, "repos/my-skills/skills");
+  mkdirSync(join(skills, "demo"), { recursive: true });
+  mkdirSync(join(home, ".pi/agent/skills"), { recursive: true });
+  expect(skillMounts(launchFrom(script, {}, "--local").run)).toEqual([`${skills}:/home/pi/.pi/agent/skills:ro`]);
+  expect(skillMounts(launchFrom(script, {}, "--local", "--skills-write").run)).toEqual([`${skills}:/home/pi/.pi/agent/skills`]);
+  const link = join(home, "bin/pi-docker");
+  Bun.spawnSync(["ln", "-s", script, link]);
+  expect(skillMounts(launchFrom(link, {}, "--local").run)).toEqual([`${skills}:/home/pi/.pi/agent/skills:ro`]);
+});
+
+test("PI_SKILLS_DIR wins, and without a my-skills clone Pi's own skills folder is mounted", () => {
+  const script = scriptIn("repos");
+  const own = join(home, ".pi/agent/skills");
+  mkdirSync(own, { recursive: true });
+  expect(skillMounts(launchFrom(script, {}, "--local").run)).toEqual([`${own}:/home/pi/.pi/agent/skills:ro`]);
+  mkdirSync(join(home, "repos/my-skills/skills"), { recursive: true });
+  const other = join(home, "other");
+  mkdirSync(other);
+  expect(skillMounts(launchFrom(script, { PI_SKILLS_DIR: other }, "--local").run)).toEqual([`${other}:/home/pi/.pi/agent/skills:ro`]);
 });

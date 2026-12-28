@@ -10,7 +10,12 @@ IMAGE_NAME="pi-sandbox"
 ROOTLESS_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.sock"
 PI_CONFIG_DIR="${HOME}/.pi/agent"
 PI_EXTENSIONS_DIR="${PI_EXTENSIONS_DIR:-${HOME}/pi-extensions}"
-PI_SKILLS_DIR="${PI_SKILLS_DIR:-${PI_CONFIG_DIR}/skills}"
+# ~/.pi/agent/skills holds links to host paths, which lead nowhere in the
+# container, so the my-skills clone next to this repository is mounted itself.
+if [ -z "${PI_SKILLS_DIR:-}" ]; then
+    PI_SKILLS_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")/my-skills/skills"
+    [ -d "$PI_SKILLS_DIR" ] || PI_SKILLS_DIR="${PI_CONFIG_DIR}/skills"
+fi
 PI_LIFEOS_CONFIG_FILE="${PI_LIFEOS_CONFIG_FILE:-${PI_CONFIG_DIR}/pi-lifeos.json}"
 # USER subdirectories masked with an empty directory unless --with-private
 # is passed. Nothing in the container reads them: the adapter never does, and
@@ -135,8 +140,8 @@ Arguments:
 
 Environment:
   PI_EXTENSIONS_DIR   Extensions directory (default: ~/pi-extensions)
-  PI_SKILLS_DIR       Skills directory (default: ~/.pi/agent/skills). A symlink is
-                      resolved host-side, so the real tree lands in the container.
+  PI_SKILLS_DIR       Skills directory (default: my-skills/skills next to this
+                      repository, or ~/.pi/agent/skills without that clone).
   PI_LIFEOS_CONFIG_FILE
                       LifeOS adapter config (default: ~/.pi/agent/pi-lifeos.json).
                       When present, package/runtime/skills/USER paths are mounted
@@ -781,7 +786,7 @@ if [ "$UNRESTRICTED_MODE" != true ] && [ -d "${PI_CONFIG_DIR}" ]; then
     DOCKER_ARGS+=(-v "${PI_CONFIG_DIR}:/home/pi/.pi/agent")
 fi
 
-# Mount skills directory (resolves host symlink). Read-only unless --skills-write:
+# Mount skills directory. Read-only unless --skills-write:
 # skills are instructions that other agents load too, so a session must not be
 # able to rewrite them unasked.
 if [ "$UNRESTRICTED_MODE" != true ] && [ -d "${PI_SKILLS_DIR}" ]; then

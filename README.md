@@ -86,14 +86,14 @@ pi-docker -- --provider anthropic      # Pass flags to PI after --
 
 ### Skills
 
-Skills are mounted from a local directory (default `~/pi-skills`). Set a custom path:
+Skills are mounted from the `my-skills/skills` clone next to this repository, or from `~/.pi/agent/skills` when there is no such clone. Set a custom path:
 
 ```bash
 # Add to your .zshrc / .bashrc:
 export PI_SKILLS_DIR=~/path/to/your/skills
 ```
 
-On the host, `~/.pi/agent/skills` is a symlink to the same repo. Inside the container, the directory is bind-mounted directly. It is read-only: skills are instructions other agents load too, so a session cannot rewrite them unless it was started with `--skills-write`.
+On the host, `~/.pi/agent/skills` is a folder with one link per skill, because Omarchy adds its own skill links there and fails when the folder is itself a symlink. Those links do not resolve in the container, so the clone is bind-mounted directly. It is read-only: skills are instructions other agents load too, so a session cannot rewrite them unless it was started with `--skills-write`.
 
 ### LifeOS package
 
