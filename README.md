@@ -58,6 +58,7 @@ pi-docker ~/extra-repo                 # Mount additional repo under /repos/extr
 pi-docker ~/repo1 ~/repo2              # Mount multiple extra directories
 pi-docker --login                      # OAuth login mode
 pi-docker --build                      # Rebuild image, then run
+pi-docker --update                     # Move to the newest Pi, checked first
 pi-docker --tools python,ghdl          # Mount individual host tools
 pi-docker --tools emacs ~/extra-repo   # Combine with other options
 pi-docker --host-apps                  # Full host application access (write jail)
@@ -528,11 +529,19 @@ Named volumes (`pi-sandbox-npm-global`, `pi-sandbox-npm-cache`) persist between 
 
 ## Updating PI
 
-1. Edit `Dockerfile` — change `ARG PI_VERSION=…` (the pi agent). `ARG BUN_VERSION=…` is the separate bun runtime pin, with its own version numbering
-2. Rebuild: `pi-docker --build` (never `sudo docker build`, see [Build the image](#1-build-the-image))
-3. Confirm: `pi-docker --version` prints the new version
-4. Clear cached extensions: `docker volume rm pi-sandbox-npm-global pi-sandbox-npm-cache` (on the rootless daemon, if you use one)
-5. First run after update will reinstall extensions into the volumes
+```bash
+pi-docker --update
+```
+
+It looks up the newest Pi on npm, builds it as `pi-sandbox:candidate`, checks that this image reports the new version, and runs one test turn in it: Pi has to use its bash tool, answer, and exit cleanly. Only then does the new image become `pi-sandbox` and `ARG PI_VERSION` in the `Dockerfile` change. When a step fails, your image and the `Dockerfile` stay as they were. It needs `curl` and `jq` on the host.
+
+The test turn uses your default model and extensions, with host networking. To test another setup, give its options: `pi-docker --host-apps --egress-allowlist --update`. `PI_UPDATE_TURN=false` skips the turn, for example when no model is running, and `PI_UPDATE_TIMEOUT` sets its limit in seconds (180).
+
+To go back, run `docker tag pi-sandbox:previous pi-sandbox` and restore the `Dockerfile`.
+
+`ARG BUN_VERSION` is the separate bun runtime, with its own version numbers; `--update` leaves it alone. Change it by hand and run `pi-docker --build`.
+
+After an update, clear cached extensions if you use `--unrestricted`: `docker volume rm pi-sandbox-npm-global pi-sandbox-npm-cache` (on the rootless daemon, if you use one). The next run reinstalls them.
 
 Because the base image is `archlinux:latest` (rolling), a rebuild also refreshes the container's glibc and system libs. If a host binary starts failing with `GLIBC_x.xx not found` after a host system update, rerun `pi-docker --build` to resync.
 

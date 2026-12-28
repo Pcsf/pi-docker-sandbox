@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE_NAME="pi-sandbox"
+IMAGE_NAME="${PI_SANDBOX_IMAGE:-pi-sandbox}"
+ALL_ARGS=("$@")
 
 # Prefer the rootless daemon when one is running. Under rootless, container
 # root maps to the invoking user through a user namespace, so --privileged and
@@ -63,6 +64,12 @@ Options:
   --login       Start in OAuth login mode (uses --network host, no security)
   --local       Use host network for local LLM access (keeps security hardening)
   --build       Build the Docker image before running
+  --update      Move the image to the newest Pi on npm, then exit: build it as
+                a separate image, check its version, run one test turn, and only
+                then switch the image and the PI_VERSION pin in the Dockerfile.
+                A step that fails changes nothing. The image it replaces stays
+                as pi-sandbox:previous. The test turn runs with the other
+                options given (--local when there are none).
   --tools LIST  Mount host tools into container (comma-separated, e.g. python,ghdl)
   --host-apps   Bind-mount host /usr/{bin,lib,lib64,lib32,libexec,sbin,share,include}
                 read-only into the container so every host-installed application
@@ -166,6 +173,7 @@ Examples:
   pi-docker ~/other-repo              # Mount extra repo under /repos/other-repo
   pi-docker --login                   # OAuth login to Anthropic, etc.
   pi-docker --build                   # Rebuild image, then run
+  pi-docker --update                  # Move to the newest Pi, checked first
   pi-docker --tools python,ghdl       # Run with host tools mounted
   pi-docker --local                   # Use host network for local LLMs
   pi-docker --local --tools python    # Combine local LLM + host tools
@@ -363,6 +371,7 @@ resolve_tool_deps() {
 LOGIN_MODE=false
 LOCAL_MODE=false
 BUILD_FIRST=false
+UPDATE_MODE=false
 HOST_APPS_MODE=false
 UNRESTRICTED_MODE=false
 USE_ROOTFUL=false
@@ -399,6 +408,9 @@ while [ $# -gt 0 ]; do
             ;;
         --build)
             BUILD_FIRST=true
+            ;;
+        --update)
+            UPDATE_MODE=true
             ;;
         --host-apps)
             HOST_APPS_MODE=true
@@ -544,6 +556,100 @@ if [ "$USE_ROOTFUL" != true ] && [ -z "${DOCKER_HOST:-}" ] && [ -S "$ROOTLESS_SO
     export DOCKER_HOST="unix://${ROOTLESS_SOCK}"
 fi
 
+image_pi_version() {
+    docker run --rm --network none --entrypoint pi "$1" --version 2>&1 | tr -d '\r' | tail -n 1
+}
+
+# One real turn on the image $1, in an empty directory, with the options this
+# launcher was given. Pi can answer and still crash while it shuts down, so both
+# the answer and the exit status count.
+update_test_turn() {
+    local arg log work name="pi-sandbox-update-$$" status=0 after=false
+    local -a opts=() pi_opts=()
+    for arg in "${ALL_ARGS[@]}"; do
+        if [ "$after" = true ]; then pi_opts+=("$arg"); continue; fi
+        case "$arg" in
+            --update|--build) ;;
+            --) after=true ;;
+            *) opts+=("$arg") ;;
+        esac
+    done
+    [ ${#opts[@]} -gt 0 ] || opts=(--local)
+    work="$(mktemp -d)"
+    log="$work.log"
+    (
+        cd "$work"
+        PI_SANDBOX_IMAGE="$1" PI_SANDBOX_NAME="$name" PI_SANDBOX_TTY=false \
+            timeout --kill-after=10 "${PI_UPDATE_TIMEOUT:-180}" "$SCRIPT_DIR/pi-docker" "${opts[@]}" -- \
+            ${pi_opts[@]+"${pi_opts[@]}"} --no-session \
+            -p 'Use the bash tool to run: echo pi-update-$((40+2)) ; then reply with only its output.'
+    ) > "$log" 2>&1 < /dev/null || status=$?
+    [ "$status" -lt 124 ] || docker rm -f "$name" >/dev/null 2>&1 || true
+    if [ "$status" -eq 0 ] && grep -q 'pi-update-42' "$log"; then
+        rm -rf "$work" "$log"
+        return 0
+    fi
+    tail -n 25 "$log" >&2
+    echo "Error: the test turn failed (exit $status)." >&2
+    rm -rf "$work" "$log"
+    return 1
+}
+
+update_pi() {
+    local dockerfile="$SCRIPT_DIR/Dockerfile" candidate="${IMAGE_NAME}:candidate" pinned latest current="" built
+    pinned="$(sed -n 's/^ARG PI_VERSION=//p' "$dockerfile")"
+    latest="$(curl -fsS --max-time 30 https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest | jq -r '.version')" || latest=""
+    if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Error: npm gave no usable version for Pi. Nothing was changed." >&2
+        return 1
+    fi
+    if [ "$(printf '%s\n' "$pinned" "$latest" | sort -V | tail -n 1)" = "$pinned" ]; then
+        latest="$pinned"
+    fi
+    if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+        current="$(image_pi_version "$IMAGE_NAME")" || true
+    fi
+    if [ "$pinned" = "$latest" ] && [ "$current" = "$latest" ]; then
+        echo "Pi $latest is the newest version, and the image already has it."
+        return 0
+    fi
+
+    echo "Building Pi $latest (the image has ${current:-none})..."
+    if ! docker build --build-arg "PI_VERSION=$latest" -t "$candidate" "$SCRIPT_DIR"; then
+        echo "Error: the build failed. Nothing was changed." >&2
+        return 1
+    fi
+    built="$(image_pi_version "$candidate")" || true
+    if [ "$built" != "$latest" ]; then
+        echo "Error: the new image reports Pi '$built', not $latest. Your image and the Dockerfile are unchanged." >&2
+        return 1
+    fi
+    if [ "${PI_UPDATE_TURN:-true}" = true ]; then
+        echo "Running one test turn on Pi $latest..."
+        if ! update_test_turn "$candidate"; then
+            echo "Your image and the Dockerfile are unchanged. The new image is kept as $candidate." >&2
+            echo "PI_UPDATE_TURN=false updates without the test turn." >&2
+            return 1
+        fi
+    fi
+
+    [ -z "$current" ] || docker tag "$IMAGE_NAME" "${IMAGE_NAME}:previous"
+    docker tag "$candidate" "$IMAGE_NAME"
+    docker rmi "$candidate" >/dev/null
+    sed -i "s/^ARG PI_VERSION=.*/ARG PI_VERSION=$latest/" "$dockerfile"
+    echo "Pi is now $latest (was ${current:-not installed}). Commit the Dockerfile to keep the pin."
+}
+
+if [ "$UPDATE_MODE" = true ]; then
+    if [ "$LOGIN_MODE" = true ]; then
+        echo "Error: --update cannot be combined with --login." >&2
+        exit 1
+    fi
+    SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+    update_pi
+    exit
+fi
+
 # Build if requested
 if [ "$BUILD_FIRST" = true ]; then
     SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -583,11 +689,15 @@ if [ "$UNRESTRICTED_MODE" = true ]; then
     WORKSPACE_MOUNT="${HOST_PWD}:${HOST_PWD}"
 fi
 
+SESSION_NAME="${PI_SANDBOX_NAME:-pi-sandbox-$$}"
+TTY_FLAGS="-it"
+[ "${PI_SANDBOX_TTY:-true}" = true ] || TTY_FLAGS="-i"
+
 DOCKER_ARGS=(
     docker run
     --rm
-    -it
-    --name "pi-sandbox-$$"
+    "$TTY_FLAGS"
+    --name "$SESSION_NAME"
     -e "TERM=${TERM:-xterm-256color}"
     -w "${CONTAINER_WORKDIR}"
     -v "${WORKSPACE_MOUNT}"
@@ -1034,7 +1144,7 @@ if [ "$LAN_BLOCK" = true ]; then
         kill -0 "$stale_pid" 2>/dev/null || docker rm -f "$stale_name" >/dev/null 2>&1 || true
     done < <(docker ps --filter label=pi-sandbox.net-session --format '{{.Names}} {{.Label "pi-sandbox.net-session"}}')
     # The session goes first: without the firewall container it has no network.
-    SESSION_CONTAINERS+=("pi-sandbox-$$" "$LAN_NET")
+    SESSION_CONTAINERS+=("$SESSION_NAME" "$LAN_NET")
     # The IPv6 prefixes this host is directly on: their devices hold public
     # addresses, which no list of private ranges would catch.
     LAN_PREFIXES6="$(ip -6 route show 2>/dev/null \
@@ -1130,7 +1240,7 @@ if [ "$EGRESS_MODE" = true ]; then
     chmod 700 "$EGRESS_DIR"
     SESSION_DIRS+=("$EGRESS_DIR")
     bun "$SCRIPT_DIR/egress/proxy.ts" --socket "$EGRESS_DIR/egress.sock" --list "$EGRESS_LIST" \
-        "${EGRESS_ADD_ARGS[@]}" --session "pi-sandbox-$$" --parent $$ 2>>"$EGRESS_LOG" &
+        "${EGRESS_ADD_ARGS[@]}" --session "$SESSION_NAME" --parent $$ 2>>"$EGRESS_LOG" &
     EGRESS_PID=$!
     SESSION_PIDS+=("$EGRESS_PID")
     for _ in $(seq 50); do
