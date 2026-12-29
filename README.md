@@ -5,7 +5,7 @@ A sandboxed Docker environment for the [PI coding agent](https://github.com/badl
 ## Features
 
 - **Filesystem isolation** — PI can only access explicitly mounted directories
-- **Minimal toolset** — `git`, `jq`, `node`, `npm`, `ripgrep`, `octave`, and `poppler` (`pdftotext`) preinstalled
+- **Minimal toolset** — `git`, `jq`, `node`, `npm`, `ripgrep`, `octave`, `poppler` (`pdftotext`) and `tesseract` (reads scanned pages, English) preinstalled
 - **Non-root execution** — runs as unprivileged `pi` user
 - **Security hardening** — dropped capabilities, no-new-privileges, read-only rootfs
 - **OAuth login support** — use your Anthropic/GitHub/Google subscription
